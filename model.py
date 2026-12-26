@@ -68,3 +68,31 @@ class SMSModel(nn.Module):
                                     ("attn.c_proj", block.out), ("ln_2", block.norm2),
                                     ("mlp.c_fc", block.expand), ("mlp.c_proj", block.reduce)]:
                     copy_layer(layer, f"h.{i}.{name}")
+
+
+class LoRALinear(nn.Module):
+    """Frozen projection plus a trainable low-rank update, initially zero."""
+    def __init__(self, base, rank=36, alpha=72):
+        super().__init__()
+        self.base = base.requires_grad_(False)
+        self.down = nn.Linear(base.in_features, rank, bias=False)
+        self.up = nn.Linear(rank, base.out_features, bias=False)
+        nn.init.zeros_(self.up.weight)
+        self.scale = alpha / rank
+
+    def forward(self, x):
+        return self.base(x) + self.scale * self.up(self.down(x))
+
+
+def enable_lora(model, rank=36, alpha=72):
+    """Apply once, after loading GPT-2 and before moving to the device."""
+    if not 0 < rank <= model.tokens.embedding_dim:
+        raise ValueError("Rank must be positive and at most the embedding width")
+    if isinstance(model.blocks[0].qkv, LoRALinear):
+        raise ValueError("This model already has adapters")
+    model.requires_grad_(False)
+    for block in model.blocks:
+        block.qkv = LoRALinear(block.qkv, rank, alpha)
+        block.out = LoRALinear(block.out, rank, alpha)
+    model.classifier.requires_grad_(True)
+    return model
